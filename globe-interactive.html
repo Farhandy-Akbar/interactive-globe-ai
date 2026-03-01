@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Interactive Globe</title>
+  <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;800&display=swap" rel="stylesheet">
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body {
+      width: 100%; height: 100%;
+      background: #01002D;
+      overflow: hidden;
+      font-family: 'Manrope', sans-serif;
+      cursor: grab;
+    }
+    body:active { cursor: grabbing; }
+
+    #stars {
+      position: fixed; inset: 0;
+      pointer-events: none; z-index: 1;
+    }
+
+    #globeViz {
+      position: fixed; inset: 0;
+      z-index: 2;
+    }
+
+    #header {
+      position: fixed;
+      top: 52px; left: 0; right: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 20px;
+      z-index: 10;
+      pointer-events: none;
+    }
+
+    #flagIcon {
+      width: 116px; height: 116px;
+      display: flex; align-items: center; justify-content: center;
+      font-size: 88px; line-height: 1;
+      transition: transform 0.2s ease;
+    }
+    #flagIcon.active { transform: scale(1.08); }
+
+    #countryName {
+      color: #ffffff;
+      font-size: clamp(40px, 5.5vw, 80px);
+      font-weight: 800;
+      letter-spacing: -3px;
+      text-transform: uppercase;
+      text-align: center;
+      line-height: 1;
+      transition: opacity 0.15s ease;
+      text-shadow: 0 0 40px rgba(80,100,255,0.4);
+    }
+
+    #tooltip {
+      display: none;
+      position: fixed;
+      background: rgba(1, 0, 45, 0.92);
+      color: #ffffff;
+      padding: 10px 18px;
+      border-radius: 10px;
+      font-size: 14px;
+      font-weight: 600;
+      pointer-events: none;
+      z-index: 20;
+      border: 1px solid rgba(255,255,255,0.18);
+      white-space: nowrap;
+    }
+
+    #loader {
+      position: fixed; inset: 0;
+      background: #01002D;
+      display: flex; align-items: center; justify-content: center;
+      z-index: 100;
+      transition: opacity 0.6s ease;
+    }
+    #loader.fade { opacity: 0; pointer-events: none; }
+    .loader-text {
+      color: rgba(255,255,255,0.5);
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: 3px;
+      text-transform: uppercase;
+    }
+
+    .globe-icon-svg { opacity: 0.7; }
+  </style>
+</head>
+<body>
+
+<div id="loader">
+  <div class="loader-text">Loading globe&hellip;</div>
+</div>
+
+<canvas id="stars"></canvas>
+
+<div id="globeViz"></div>
+
+<div id="header">
+  <div id="flagIcon">
+    <svg class="globe-icon-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="92" height="92">
+      <circle cx="50" cy="50" r="46" fill="none" stroke="rgba(255,255,255,0.38)" stroke-width="2.5"/>
+      <ellipse cx="50" cy="50" rx="26" ry="46" fill="none" stroke="rgba(255,255,255,0.38)" stroke-width="2.5"/>
+      <line x1="4" y1="50" x2="96" y2="50" stroke="rgba(255,255,255,0.3)" stroke-width="2"/>
+      <ellipse cx="50" cy="50" rx="46" ry="16" fill="none" stroke="rgba(255,255,255,0.18)" stroke-width="1.5"/>
+      <ellipse cx="50" cy="50" rx="46" ry="32" fill="none" stroke="rgba(255,255,255,0.12)" stroke-width="1"/>
+    </svg>
+  </div>
+  <div id="countryName">HOVER A COUNTRY</div>
+</div>
+
+<div id="tooltip"></div>
+
+<script src="https://unpkg.com/three@0.155.0/build/three.min.js"></script>
+<script src="https://unpkg.com/globe.gl@2.27.2/dist/globe.gl.min.js"></script>
+<script src="https://unpkg.com/topojson-client@3/dist/topojson-client.min.js"></script>
+<script>
+(function () {
+  // --- Stars ---
+  var sc = document.getElementById('stars');
+  var ctx = sc.getContext('2d');
+  sc.width = window.innerWidth;
+  sc.height = window.innerHeight;
+  for (var i = 0; i < 600; i++) {
+    var x = Math.random() * sc.width;
+    var y = Math.random() * sc.height;
+    // Mix of tiny dots and occasional brighter larger stars
+    var r = Math.random() < 0.85 ? Math.random() * 0.9 + 0.15 : Math.random() * 1.8 + 0.8;
+    var a = Math.random() * 0.6 + 0.2;
+    // Slight color variation: most white, some warm/cool tints
+    var tint = Math.random();
+    var color = tint < 0.15
+      ? 'rgba(200,220,255,' + a + ')'   // cool blue-white
+      : tint < 0.25
+        ? 'rgba(255,230,200,' + a + ')' // warm yellow-white
+        : 'rgba(255,255,255,' + a + ')'; // pure white
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Polygon colors: transparent normally, subtle highlight on hover
+  var POLY_NORMAL = 'rgba(0,0,0,0)';
+  var POLY_HOVER  = 'rgba(255,255,255,0.18)';
+
+  // --- Flag emoji generator from ISO-3166-1 alpha-2 code ---
+  // Uses Regional Indicator Symbols (no literal emoji in source)
+  var A_CODE = 65; // 'A'.charCodeAt(0)
+  var RI_BASE = 0x1F1E6; // Regional Indicator A
+  function isoToFlag(code) {
+    if (!code || code.length !== 2) return null;
+    try {
+      return String.fromCodePoint(RI_BASE + code.charCodeAt(0) - A_CODE) +
+             String.fromCodePoint(RI_BASE + code.charCodeAt(1) - A_CODE);
+    } catch(e) { return null; }
+  }
+
+  // Country name -> ISO-3166-1 alpha-2
+  var ISO = {
+    'Afghanistan':'AF','Albania':'AL','Algeria':'DZ','Angola':'AO','Argentina':'AR',
+    'Australia':'AU','Austria':'AT','Azerbaijan':'AZ','Bangladesh':'BD','Belarus':'BY',
+    'Belgium':'BE','Bolivia':'BO','Bosnia and Herz.':'BA','Brazil':'BR','Bulgaria':'BG',
+    'Cambodia':'KH','Cameroon':'CM','Canada':'CA','Central African Rep.':'CF',
+    'Chile':'CL','China':'CN','Colombia':'CO','Croatia':'HR','Cuba':'CU',
+    'Czech Republic':'CZ','Czechia':'CZ','Denmark':'DK','Dominican Republic':'DO',
+    'Ecuador':'EC','Egypt':'EG','El Salvador':'SV','Estonia':'EE','Ethiopia':'ET',
+    'Finland':'FI','France':'FR','Germany':'DE','Ghana':'GH','Greece':'GR',
+    'Guatemala':'GT','Honduras':'HN','Hungary':'HU','India':'IN','Indonesia':'ID',
+    'Iran':'IR','Iraq':'IQ','Ireland':'IE','Israel':'IL','Italy':'IT',
+    'Japan':'JP','Jordan':'JO','Kazakhstan':'KZ','Kenya':'KE',
+    'South Korea':'KR','Korea':'KR','Kosovo':'XK','Kuwait':'KW',
+    'Latvia':'LV','Lebanon':'LB','Libya':'LY','Lithuania':'LT',
+    'Malaysia':'MY','Mali':'ML','Mexico':'MX','Morocco':'MA',
+    'Mozambique':'MZ','Myanmar':'MM','Namibia':'NA','Nepal':'NP',
+    'Netherlands':'NL','New Zealand':'NZ','Nicaragua':'NI','Niger':'NE',
+    'Nigeria':'NG','North Korea':'KP','North Macedonia':'MK','Norway':'NO',
+    'Oman':'OM','Pakistan':'PK','Panama':'PA','Paraguay':'PY',
+    'Peru':'PE','Philippines':'PH','Poland':'PL','Portugal':'PT',
+    'Qatar':'QA','Romania':'RO','Russia':'RU','Rwanda':'RW',
+    'Saudi Arabia':'SA','Senegal':'SN','Serbia':'RS','Slovakia':'SK',
+    'Slovenia':'SI','Somalia':'SO','South Africa':'ZA','South Sudan':'SS',
+    'Spain':'ES','Sudan':'SD','Sweden':'SE','Switzerland':'CH',
+    'Syria':'SY','Taiwan':'TW','Tajikistan':'TJ','Tanzania':'TZ',
+    'Thailand':'TH','Timor-Leste':'TL','Tunisia':'TN','Turkey':'TR',
+    'Turkmenistan':'TM','Uganda':'UG','Ukraine':'UA',
+    'United Arab Emirates':'AE','United Kingdom':'GB',
+    'United States of America':'US','Uruguay':'UY','Uzbekistan':'UZ',
+    'Venezuela':'VE','Vietnam':'VN','W. Sahara':'EH',
+    'Yemen':'YE','Zambia':'ZM','Zimbabwe':'ZW'
+  };
+
+  var defaultSVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="88" height="88"><circle cx="50" cy="50" r="46" fill="none" stroke="rgba(255,255,255,0.38)" stroke-width="2.5"/><ellipse cx="50" cy="50" rx="26" ry="46" fill="none" stroke="rgba(255,255,255,0.38)" stroke-width="2.5"/><line x1="4" y1="50" x2="96" y2="50" stroke="rgba(255,255,255,0.3)" stroke-width="2"/><ellipse cx="50" cy="50" rx="46" ry="16" fill="none" stroke="rgba(255,255,255,0.18)" stroke-width="1.5"/><ellipse cx="50" cy="50" rx="46" ry="32" fill="none" stroke="rgba(255,255,255,0.12)" stroke-width="1"/></svg>';
+
+  var hovered = null;
+  var nameEl  = document.getElementById('countryName');
+  var flagEl  = document.getElementById('flagIcon');
+  var tip     = document.getElementById('tooltip');
+
+  function setCountry(d) {
+    if (d) {
+      var name = d.properties.name || 'Unknown';
+      nameEl.textContent = name.toUpperCase();
+      var flag = isoToFlag(ISO[name]);
+      if (flag) {
+        flagEl.innerHTML = '<span style="font-size:88px;line-height:1;">' + flag + '</span>';
+        flagEl.classList.add('active');
+      } else {
+        flagEl.innerHTML = defaultSVG;
+        flagEl.classList.remove('active');
+      }
+    } else {
+      nameEl.textContent = 'HOVER A COUNTRY';
+      flagEl.innerHTML = defaultSVG;
+      flagEl.classList.remove('active');
+      tip.style.display = 'none';
+    }
+  }
+
+  fetch('https://cdn.jsdelivr.net/npm/world-atlas@2/countries-110m.json')
+    .then(function (r) { return r.json(); })
+    .then(function (world) {
+      var countries = topojson.feature(world, world.objects.countries);
+
+      var globe = Globe({ animateIn: true })
+        .globeImageUrl('https://unpkg.com/three-globe/example/img/earth-blue-marble.jpg')
+        .bumpImageUrl('https://unpkg.com/three-globe/example/img/earth-topology.png')
+        .backgroundColor('#01002D')
+        .atmosphereColor('rgba(100,160,255,0.9)')
+        .atmosphereAltitude(0.15)
+        .polygonsData(countries.features)
+        .polygonAltitude(function (d) { return d === hovered ? 0.012 : 0.005; })
+        .polygonCapColor(function (d) { return d === hovered ? POLY_HOVER : POLY_NORMAL; })
+        .polygonSideColor(function () { return 'rgba(0,0,0,0)'; })
+        .polygonStrokeColor(function () { return 'rgba(255,255,255,0.06)'; })
+        .onPolygonHover(function (d) {
+          hovered = d;
+          globe
+            .polygonCapColor(function (f) { return f === hovered ? POLY_HOVER : POLY_NORMAL; })
+            .polygonAltitude(function (f) { return f === hovered ? 0.012 : 0.005; });
+
+          setCountry(d);
+
+          if (d) {
+            var name = d.properties.name || '';
+            tip.textContent = name;
+            tip.style.display = 'block';
+          }
+        })
+        .width(window.innerWidth)
+        .height(window.innerHeight)
+        (document.getElementById('globeViz'));
+
+      // Mouse move → tooltip follows cursor
+      document.addEventListener('mousemove', function (e) {
+        if (tip.style.display !== 'none') {
+          tip.style.left = (e.clientX + 14) + 'px';
+          tip.style.top  = (e.clientY - 38) + 'px';
+        }
+      });
+
+      // Controls
+      var controls = globe.controls();
+      controls.autoRotate       = true;
+      controls.autoRotateSpeed  = 0.35;
+      controls.enableDamping    = true;
+      controls.dampingFactor    = 0.08;
+      controls.enableZoom       = true;
+      controls.minDistance      = 105;
+      controls.maxDistance      = 380;
+
+      // Stop auto-rotate on user interaction, resume after idle
+      var rotateTimer = null;
+      globe.renderer().domElement.addEventListener('pointerdown', function () {
+        controls.autoRotate = false;
+        clearTimeout(rotateTimer);
+      });
+      globe.renderer().domElement.addEventListener('pointerup', function () {
+        clearTimeout(rotateTimer);
+        rotateTimer = setTimeout(function () { controls.autoRotate = true; }, 3000);
+      });
+
+      globe.pointOfView({ lat: 15, lng: 10, altitude: 1.85 });
+
+      // --- Enhanced lighting ---
+      var scene = globe.scene();
+      // Soften the existing ambient light
+      scene.children.forEach(function (child) {
+        if (child.isAmbientLight) child.intensity = 0.35;
+      });
+      // Add a directional sun light from upper-right
+      var sunLight = new THREE.DirectionalLight(0xffffff, 1.4);
+      sunLight.position.set(4, 2, 2);
+      scene.add(sunLight);
+      // Subtle fill light from the opposite side to soften harsh shadows
+      var fillLight = new THREE.DirectionalLight(0x4466aa, 0.25);
+      fillLight.position.set(-4, -1, -1);
+      scene.add(fillLight);
+
+      // --- Cloud layer ---
+      var cloudSphere = null;
+      new THREE.TextureLoader().load(
+        'https://unpkg.com/three-globe/example/img/earth-clouds.png',
+        function (cloudsTexture) {
+          cloudSphere = new THREE.Mesh(
+            new THREE.SphereGeometry(globe.getGlobeRadius() * 1.005, 75, 75),
+            new THREE.MeshPhongMaterial({
+              map: cloudsTexture,
+              transparent: true,
+              opacity: 0.82,
+              depthWrite: false
+            })
+          );
+          globe.scene().add(cloudSphere);
+        }
+      );
+
+      // Cloud rotation loop
+      (function rotateClouds() {
+        if (cloudSphere) cloudSphere.rotation.y += 0.0003;
+        requestAnimationFrame(rotateClouds);
+      })();
+
+      // Fade out loader
+      var loader = document.getElementById('loader');
+      loader.classList.add('fade');
+      setTimeout(function () { loader.style.display = 'none'; }, 700);
+    })
+    .catch(function (err) {
+      console.error('Globe load error:', err);
+      document.getElementById('loader').querySelector('.loader-text').textContent = 'Failed to load. Check your connection.';
+    });
+
+  // Resize handler
+  window.addEventListener('resize', function () {
+    sc.width  = window.innerWidth;
+    sc.height = window.innerHeight;
+  });
+})();
+</script>
+</body>
+</html>
